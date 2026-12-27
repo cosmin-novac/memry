@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 from functools import partial
 from typing import Annotated, Any
@@ -26,7 +27,7 @@ from .filters import Filters
 from .intelligence.when import describe_when, describe_when_asked
 from .models import EventType, MemoryType, parse_said_at
 from .principal import ADMIN, Principal
-from .store import FilteredSearch, MemoryStore
+from .store import FilteredSearch, MemoryStore, search_session
 
 # ASGI scope key the HTTP server uses to hand the authenticated identity to
 # the tools below. See memry.rest.create_app.
@@ -396,11 +397,23 @@ def create_server(
         """
         return _principal().namespace(user_id or default_user)
 
+    def _session_key() -> str | None:
+        """A hash of the client's MCP session id (the ``mcp-session-id``
+        header of streamable HTTP), for the search log; None on stdio or
+        without the header."""
+        try:
+            request = mcp.get_context().request_context.request
+            session = request.headers.get("mcp-session-id") if request is not None else None
+        except (ValueError, AttributeError, LookupError):
+            return None
+        return hashlib.sha256(session.encode()).hexdigest()[:16] if session else None
+
     # Store calls are synchronous (SQLite + provider HTTP). FastMCP runs sync
     # tools directly on the event loop, so every tool below is async and hops
     # to a worker thread - one slow LLM call must not stall the whole server.
     async def _threaded(fn, /, **kwargs):
-        return await anyio.to_thread.run_sync(partial(fn, **kwargs))
+        with search_session(_session_key()):  # the worker thread runs in a copy of this context
+            return await anyio.to_thread.run_sync(partial(fn, **kwargs))
 
     @mcp.tool(
         annotations=ToolAnnotations(

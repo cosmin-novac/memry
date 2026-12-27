@@ -783,6 +783,24 @@ class MemoryBackend(ABC):
     @abstractmethod
     def history(self, memory_id: str) -> list[MemoryEvent]: ...
 
+    # -- the search log (``retrieval.search_log``) ------------------------
+    # A backend without one keeps no search.
+    def log_search(self, row: dict[str, Any], *, before: str | None = None) -> None:
+        """Keep one search and delete those older than ``before``."""
+        return None
+
+    def search_log_rows(self, *, user_id: str | None = None) -> list[dict[str, Any]]:
+        """The kept searches, oldest first."""
+        return []
+
+    def prune_search_log(self, before: str) -> int:
+        """Delete the kept searches older than ``before``; how many."""
+        return 0
+
+    def delete_search_log(self, *, user_id: str) -> int:
+        """Delete every kept search of a namespace; how many."""
+        return 0
+
     # -- lossless backup / restore ---------------------------------------
     def export_backup(self, scope: Scope) -> dict[str, Any]:
         raise NotImplementedError("this backend cannot create lossless Memry backups")

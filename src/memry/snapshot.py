@@ -182,7 +182,10 @@ def copy_database(source: Path, dest: Path) -> None:
 
     The copy reads from a connection of its own, so it never waits on
     Memry's backend lock, and steps a few pages at a time with a short pause,
-    so the server's writes get through between steps."""
+    so the server's writes get through between steps.
+
+    The copy is made without the search log (``retrieval.search_log``): its
+    rows are deleted from the copy and overwritten with zeros."""
     if not source.exists():
         raise SnapshotError(f"{source} does not exist")
     src = sqlite3.connect(str(source), timeout=30)
@@ -204,6 +207,10 @@ def copy_database(source: Path, dest: Path) -> None:
             # A rollback-journal file: the copy then is one file, with no
             # -wal or -shm beside it, and opens read-only without writing.
             dst.execute("PRAGMA journal_mode=DELETE")
+            if dst.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                           "AND name = 'search_log'").fetchone():
+                dst.execute("PRAGMA secure_delete=ON")
+                dst.execute("DELETE FROM search_log")
             dst.commit()
         finally:
             dst.close()

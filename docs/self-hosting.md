@@ -234,6 +234,20 @@ Backblaze B2 (`https://s3.<region>.backblazeb2.com`) and Contabo Object Storage
 from the bucket, download `memry.db.gz` (and `auth.db.gz`), unzip them with `gunzip`, and
 follow the restore steps above.
 
+## The search log
+
+Set `MEMRY_SEARCH_LOG=1` (or `retrieval.search_log`) to keep one row per search in the
+`search_log` table of `memry.db`. It is off by default, because it contains what people ask.
+
+A row has the time, the namespace, agent and run, the text of the query, how the search was
+ordered and how long it took. `returned` lists the memories returned, best first, as
+`[memory id, score, relevance]`. The relevance is the decision provider's, and `null` for a
+memory it did not judge. `session` is a hash of the client's MCP session id, so you can read
+the searches of one client session together.
+
+Rows older than 90 days are deleted. When you delete a whole namespace, its rows are deleted
+too. `memry export` and the snapshots are made without the log. Search does not read it.
+
 ## Multi-tenant mode
 
 Serve several teams or customers from one Memry server, each with their own API key and an

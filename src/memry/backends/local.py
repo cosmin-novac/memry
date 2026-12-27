@@ -110,6 +110,36 @@ CREATE TABLE IF NOT EXISTS memory_property_vectors (
     embedding_model TEXT,
     masked_hash TEXT
 );
+-- The search log (``retrieval.search_log``): one row per search. Not in a
+-- backup or a snapshot, because it contains what people asked.
+-- mode: "linked" (the question is about a known entity: seeds > 0), "text"
+-- (about none) or "browse" (no query text).
+-- judged: whether the decision provider judged the search; best_judged is its
+-- highest relevance.
+-- returned: the memories returned, best first, as a JSON list of
+-- [memory id, score, relevance]; relevance is null for a memory not judged.
+-- session: a hash of the client's MCP session id for a search over MCP HTTP,
+-- else NULL.
+CREATE TABLE IF NOT EXISTS search_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    user_id TEXT,
+    agent_id TEXT,
+    run_id TEXT,
+    query TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    seeds INTEGER NOT NULL DEFAULT 0,
+    first_person INTEGER NOT NULL DEFAULT 0,
+    filtered INTEGER NOT NULL DEFAULT 0,
+    judged INTEGER NOT NULL DEFAULT 0,
+    best_judged REAL DEFAULT NULL,
+    results INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL NOT NULL DEFAULT 0,
+    returned TEXT DEFAULT NULL,
+    session TEXT DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_log_ns ON search_log(user_id, at);
+CREATE INDEX IF NOT EXISTS idx_search_log_at ON search_log(at);
 CREATE INDEX IF NOT EXISTS idx_memories_invalid ON memories(invalid_at);
 -- what a memory replaced, read when it is deleted for good (``replaced_by``)
 CREATE INDEX IF NOT EXISTS idx_memories_superseded ON memories(superseded_by)
@@ -419,6 +449,11 @@ _BACKUP_TABLE_KEYS: dict[str, tuple[str, ...]] = {
     "relations": ("id",),
 }
 _BACKUP_ORDER = tuple(_BACKUP_TABLE_KEYS)
+#: The columns of a kept search, as written by ``log_search``.
+_SEARCH_LOG_COLS = (
+    "at", "user_id", "agent_id", "run_id", "query", "mode", "seeds", "first_person",
+    "filtered", "judged", "best_judged", "results", "latency_ms", "returned", "session",
+)
 #: The tables whose rows carry a namespace, but for the legacy tag index
 #: (``topics``), which ``adopt_unscoped`` moves apart.
 _NAMESPACED_TABLES = (
@@ -4710,8 +4745,44 @@ class LocalBackend(MemoryBackend):
             table, f"{column} IN ({placeholders})", tuple(sorted(values))
         )
 
+    # --- the search log (``retrieval.search_log``) -----------------------------
+    def log_search(self, row: dict[str, Any], *, before: str | None = None) -> None:
+        """Keep one search (the columns of ``search_log`` but ``id``) and, in
+        the same transaction, delete those older than ``before``."""
+        with self._lock:
+            self._db.execute(
+                f"INSERT INTO search_log ({', '.join(_SEARCH_LOG_COLS)}) "
+                f"VALUES ({', '.join('?' * len(_SEARCH_LOG_COLS))})",
+                [row[c] for c in _SEARCH_LOG_COLS])
+            if before is not None:
+                self._db.execute("DELETE FROM search_log WHERE at < ?", (before,))
+            self._commit()
+
+    def search_log_rows(self, *, user_id: str | None = None) -> list[dict[str, Any]]:
+        """The kept searches, oldest first, of one namespace or of all."""
+        where, params = ("WHERE user_id = ? ", (user_id,)) if user_id is not None else ("", ())
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM search_log {where}ORDER BY at, id", params).fetchall()
+        return [dict(row) for row in rows]
+
+    def prune_search_log(self, before: str) -> int:
+        """Delete the kept searches older than ``before``; how many."""
+        with self._lock:
+            cur = self._db.execute("DELETE FROM search_log WHERE at < ?", (before,))
+            self._commit()
+        return cur.rowcount
+
+    def delete_search_log(self, *, user_id: str) -> int:
+        """Delete every kept search of a namespace; how many."""
+        with self._lock:
+            cur = self._db.execute("DELETE FROM search_log WHERE user_id = ?", (user_id,))
+            self._commit()
+        return cur.rowcount
+
     def export_backup(self, scope: Scope) -> dict[str, Any]:
-        """Export exact source records; FTS and ANN remain derived indexes."""
+        """Export exact source records; FTS and ANN remain derived indexes.
+        The search log is left out: it contains what people asked."""
         with self._lock:
             clause, params = _scope_clause(scope)
             tables: dict[str, list[dict[str, Any]]] = {

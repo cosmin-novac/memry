@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 import difflib
@@ -651,6 +653,34 @@ class _Reads:
                 if self.admits(memory)]
 
 
+#: The search log (``retrieval.search_log``) contains a search for this many
+#: days; older ones are deleted with the next search kept and every night by
+#: the server.
+SEARCH_LOG_DAYS = 90
+
+#: The key of the client session a search belongs to, kept in the search log
+#: as ``session``. The MCP server sets it per tool call; for other callers it
+#: is None.
+_SEARCH_SESSION: ContextVar[str | None] = ContextVar("memry_search_session", default=None)
+
+
+def _search_log_cutoff(now: datetime | None = None) -> str:
+    """The time before which a kept search is deleted."""
+    now = now or datetime.now(timezone.utc)
+    return (now - timedelta(days=SEARCH_LOG_DAYS)).isoformat(timespec="seconds")
+
+
+@contextmanager
+def search_session(key: str | None):
+    """Searches inside this block are kept in the search log with ``key`` as
+    their session."""
+    token = _SEARCH_SESSION.set(key)
+    try:
+        yield
+    finally:
+        _SEARCH_SESSION.reset(token)
+
+
 @dataclass
 class _SearchPlan:
     """One search as it goes through the stages of ``MemoryStore.search``:
@@ -675,6 +705,9 @@ class _SearchPlan:
     #: stages 5 and 6: each memory judged (member of the set, score), in the
     #: order judged
     judged: dict[str, tuple[bool, float]] = field(default_factory=dict)
+    #: the decision provider's own relevance of each memory judged, before
+    #: aboutness and the override; read by the search log only
+    relevance: dict[str, float] = field(default_factory=dict)
 
 
 def _cut(vector: list[float], keep: int | None) -> list[float]:
@@ -1957,6 +1990,77 @@ class MemoryStore:
         evidence: bool = True,
         filters: Filters | None = None,
     ) -> list[SearchResult]:
+        """The memories that best answer ``query``, best first (``_search``
+        has the stages). With ``retrieval.search_log`` on, each search is kept
+        as one row of the search log (``_log_search``)."""
+        note: dict[str, Any] = {}
+        started = time.perf_counter()
+        found = self._search(
+            query, user_id=user_id, agent_id=agent_id, run_id=run_id, limit=limit,
+            include_invalid=include_invalid, categories=categories, entity_id=entity_id,
+            since=since, until=until, when_since=when_since, when_until=when_until,
+            relational=relational, evidence=evidence, filters=filters, note=note)
+        if self.config.retrieval.search_log:
+            filtered = bool(categories or entity_id or since or until or when_since
+                            or when_until or (filters is not None and filters.active))
+            self._log_search(query, found, user_id=user_id, agent_id=agent_id, run_id=run_id,
+                             note=note, filtered=filtered,
+                             latency_ms=(time.perf_counter() - started) * 1000)
+        return found
+
+    def _log_search(
+        self, query: str, found: list[SearchResult], *, user_id: str | None,
+        agent_id: str | None, run_id: str | None, note: dict[str, Any], filtered: bool,
+        latency_ms: float,
+    ) -> None:
+        """Keep one search in the search log, with the memories returned, best
+        first, as [id, score, relevance], and the session it belongs to
+        (``search_session``). A failure here is logged as a warning, and the
+        search still returns its results."""
+        try:
+            relevance = {mid: round(float(value), 4)
+                         for mid, value in note.get("relevance", {}).items()}
+            self.backend.log_search({
+                "at": utcnow(), "user_id": self._namespace(user_id),
+                "agent_id": agent_id, "run_id": run_id,
+                "query": " ".join((query or "").split()),
+                "mode": note.get("mode", "text"), "seeds": note.get("seeds", 0),
+                "first_person": int(note.get("first_person", False)),
+                "filtered": int(filtered), "judged": int(bool(relevance)),
+                "best_judged": max(relevance.values(), default=None),
+                "results": len(found), "latency_ms": round(latency_ms, 1),
+                "returned": json.dumps([[r.memory.id, round(float(r.score), 4),
+                                         relevance.get(r.memory.id)] for r in found]),
+                "session": _SEARCH_SESSION.get(),
+            }, before=_search_log_cutoff())
+        except Exception as exc:
+            log.warning("search not kept in the search log: %s", exc)
+
+    def prune_search_log(self, now: datetime | None = None) -> int:
+        """Delete the searches kept longer than ``SEARCH_LOG_DAYS`` days, of
+        every namespace; how many."""
+        return self.backend.prune_search_log(_search_log_cutoff(now))
+
+    def _search(
+        self,
+        query: str,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        run_id: str | None = None,
+        limit: int = 10,
+        include_invalid: bool = False,
+        categories: list[str] | None = None,
+        entity_id: str | list[str] | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        when_since: str | None = None,
+        when_until: str | None = None,
+        relational: bool = True,
+        evidence: bool = True,
+        filters: Filters | None = None,
+        note: dict[str, Any] | None = None,
+    ) -> list[SearchResult]:
         """The memories that best answer ``query``, best first.
 
         Every search runs one pipeline, its stages in this order, each rule
@@ -1992,7 +2096,13 @@ class MemoryStore:
         others: those read in SQL join ``categories`` and ``entity_id``, and
         the rest are read once over the scope (``_admitted``) into the set
         of memories every stage keeps to (``_Reads.among``), so a memory
-        they drop is never a candidate, however well it matches."""
+        they drop is never a candidate, however well it matches.
+
+        ``note`` is filled with what the search log keeps about the search:
+        "mode" ("linked" with seeds, "text" without, "browse" for no query
+        text), "seeds", "first_person" and "relevance" (of each memory
+        judged)."""
+        note = {} if note is None else note
         scope = Scope(user_id=user_id, agent_id=agent_id, run_id=run_id)
         if filters is not None:
             filters = self.resolve_filters(filters, user_id=user_id, agent_id=agent_id)
@@ -2006,6 +2116,7 @@ class MemoryStore:
                 return []
         # No query text = browse by tag/date rather than rank by relevance.
         if not (query or "").strip():
+            note["mode"] = "browse"
             memories = self.get_all(
                 user_id=user_id, agent_id=agent_id, run_id=run_id,
                 include_invalid=include_invalid, limit=limit,
@@ -2027,6 +2138,8 @@ class MemoryStore:
                        when_since, when_until, among)
         # 1. the seeds, the question as it is read, and whether it is judged
         plan = self._plan(query, reads, relational)
+        note.update(mode="linked" if plan.seeds else "text", seeds=len(plan.seeds),
+                    first_person=plan.first_person, relevance=plan.relevance)
         # 2. the candidates: the text ranking, as deep for every search
         query_vector = self._query_vector(query)  # the ranking and the evidence read it
         results = self._text_ranking(query, reads, limit, query_vector)
@@ -2520,6 +2633,7 @@ class MemoryStore:
                        if x != thing and thing in homes.get(x, ())}
             return max([own] + [best[x] for x in between])
 
+        plan.relevance.update(judged)
         for mid, value in judged.items():
             result = found[mid]
             held = 1.0  # what the override leaves of the answer
@@ -3844,6 +3958,9 @@ class MemoryStore:
         memories = self.backend.list_memories(scope, limit=1_000_000)
         for memory in memories:
             self.delete(memory.id, hard=hard)
+        if user_id is not None and agent_id is None and run_id is None:
+            # the namespace's searches are deleted with its memories
+            self.backend.delete_search_log(user_id=user_id)
         return len(memories)
 
     # ------------------------------------------------------------------
