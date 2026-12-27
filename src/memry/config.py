@@ -182,6 +182,12 @@ class RetrievalConfig(BaseModel):
     #: (``MemoryStore.evidence``); 0 shows none. A memory is a summary, and the
     #: turn it came from keeps what the summary left out.
     evidence_tokens: int = 600
+    #: The search log: one row per search in ``memry.db``, with its time,
+    #: namespace, the text of the query and the memories returned. Off unless
+    #: set (``MEMRY_SEARCH_LOG=1``), because it contains what people asked. A
+    #: row is deleted after ``store.SEARCH_LOG_DAYS`` days. Exports and
+    #: snapshots are made without it.
+    search_log: bool = False
 
     @field_validator("relational_mode", "relational_fusion", mode="before")
     @classmethod
@@ -448,6 +454,7 @@ def _from_env() -> dict[str, Any]:
     put(None, "public_url", e("MEMRY_PUBLIC_URL"))
 
     put("decay", "durability", _bool(e("MEMRY_DURABILITY")))
+    put("retrieval", "search_log", _bool(e("MEMRY_SEARCH_LOG")))
     put("snapshot", "dir", e("MEMRY_SNAPSHOT_DIR"))
     put("snapshot", "at", e("MEMRY_SNAPSHOT_AT"))
     put("snapshot", "host_dir", e("MEMRY_SNAPSHOT_HOST_DIR"))

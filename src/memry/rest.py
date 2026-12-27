@@ -5034,6 +5034,8 @@ def create_app(
             try:
                 now = datetime.now(timezone.utc)
                 processed = 0
+                # the search log's 90 days hold while upkeep is paused too
+                await run_in_threadpool(partial(store.prune_search_log, now))
                 if not store.upkeep_paused():
                     # No fallback to None when the store is empty: there is
                     # nothing to do. None among the namespaces is the memories
